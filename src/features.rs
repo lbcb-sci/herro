@@ -1,6 +1,5 @@
 use npyz::WriterBuilder;
 use rustc_hash::FxHashMap as HashMap;
-use rustc_hash::FxHashSet as HashSet;
 use std::cmp::Reverse;
 use std::fs::{create_dir_all, File};
 use std::io::prelude::*;
@@ -108,8 +107,8 @@ fn get_query_region(window: &OverlapWindow, tid: u32) -> (u32, u32) {
 }
 
 fn get_features_for_ol_window(
-    mut bases: ArrayViewMut1<'_, u8>,
-    mut quals: ArrayViewMut1<'_, u8>,
+    bases: ArrayViewMut1<'_, u8>,
+    quals: ArrayViewMut1<'_, u8>,
     window: &OverlapWindow,
     cigar: &[u8],
     query: &HAECRecord,
@@ -125,33 +124,57 @@ fn get_features_for_ol_window(
         (window.overlap.tstart, window.overlap.tend)
     };
 
-    let mut query_iter: Box<dyn DoubleEndedIterator<Item = (&u8, &u8)>> =
-        match window.overlap.strand {
-            Strand::Forward => {
-                let range = (qstart + window.qstart) as usize..(qstart + window.qend) as usize;
-                let qlen = (window.qend - window.qstart) as usize;
+    match window.overlap.strand {
+        Strand::Forward => {
+            let range = (qstart + window.qstart) as usize..(qstart + window.qend) as usize;
+            let qlen = (window.qend - window.qstart) as usize;
 
-                query.seq.get_subseq(range.clone(), qbuffer);
-                let quals = &query.qual[range];
+            query.seq.get_subseq(range.clone(), qbuffer);
+            let qquals = &query.qual[range];
 
-                Box::new(qbuffer[..qlen].iter().zip(quals))
-            }
-            Strand::Reverse => {
-                let range = (qend - window.qend) as usize..(qend - window.qstart) as usize;
-                let qlen = (window.qend - window.qstart) as usize;
+            write_ol_window_features(
+                qbuffer[..qlen].iter().zip(qquals),
+                bases,
+                quals,
+                window,
+                cigar,
+                offset,
+                max_ins,
+            )
+        }
+        Strand::Reverse => {
+            let range = (qend - window.qend) as usize..(qend - window.qstart) as usize;
+            let qlen = (window.qend - window.qstart) as usize;
 
-                query.seq.get_rc_subseq(range.clone(), qbuffer);
-                let quals = &query.qual[range];
+            query.seq.get_rc_subseq(range.clone(), qbuffer);
+            let qquals = &query.qual[range];
 
-                Box::new(
-                    qbuffer[..qlen]
-                        .iter()
-                        .zip(quals.iter().rev())
-                        .map(|(b, q)| (&BASE_LOWER[*b as usize], q)),
-                )
-            }
-        };
+            write_ol_window_features(
+                qbuffer[..qlen]
+                    .iter()
+                    .zip(qquals.iter().rev())
+                    .map(|(b, q)| (&BASE_LOWER[*b as usize], q)),
+                bases,
+                quals,
+                window,
+                cigar,
+                offset,
+                max_ins,
+            )
+        }
+    }
+}
 
+// Generic over the query iterator so each strand case is monomorphised (no per-base virtual call).
+fn write_ol_window_features<'a>(
+    mut query_iter: impl Iterator<Item = (&'a u8, &'a u8)>,
+    mut bases: ArrayViewMut1<'_, u8>,
+    mut quals: ArrayViewMut1<'_, u8>,
+    window: &OverlapWindow,
+    cigar: &[u8],
+    offset: usize,
+    max_ins: &[u16],
+) {
     let cigar = CigarIter::new(&cigar[window.cigar_start_idx..window.cigar_end_idx]);
 
     // Get features
@@ -383,7 +406,7 @@ pub(crate) fn extract_features<'a, T: FeaturesOutput<'a>>(
         });
 
         // Sort window to take TOP-K
-        windows[i].sort_by_key(|ow| {
+        windows[i].sort_by_cached_key(|ow| {
             let cigar = ovlps_cigar_map
                 .get(&ow.overlap.return_other_id(rid))
                 .unwrap();
@@ -468,23 +491,21 @@ pub(crate) fn extract_features<'a, T: FeaturesOutput<'a>>(
             .filter(|&(_, b)| *b != b'*')
             .map(|(i, _)| i)
             .collect::<Vec<_>>();
-        let indices = supported
+        let mut indices = supported
             .iter()
             .map(|s| pos_to_idx[s.pos as usize] + s.ins as usize)
-            .collect::<HashSet<_>>();
+            .collect::<Vec<_>>();
+        indices.sort_unstable();
+        indices.dedup();
 
         let tgt = bases.slice(s![.., 0]);
 
         for (qid, row_idx) in qids.iter().zip(1..) {
             let qry = bases.slice(s![.., row_idx]);
 
-            for (pos, (tgt_b, qry_b)) in tgt.iter().zip(qry.iter()).enumerate() {
-                if !indices.contains(&pos) {
-                    continue;
-                }
-
-                let t = (*tgt_b as char).to_ascii_uppercase();
-                let q = (*qry_b as char).to_ascii_uppercase();
+            for &pos in indices.iter() {
+                let t = (tgt[pos] as char).to_ascii_uppercase();
+                let q = (qry[pos] as char).to_ascii_uppercase();
 
                 if t == '*' {
                     continue;
@@ -512,48 +533,41 @@ pub(crate) fn extract_features<'a, T: FeaturesOutput<'a>>(
         let mut sr = (0..iden.len()).collect::<Vec<_>>();
         sr.sort_by_key(|&i| Reverse(iden[i]));
 
-        let mut new_bases = Vec::new();
-        let mut new_quals = Vec::new();
+        let src_cols: Vec<usize> = sr
+            .iter()
+            .take(TOP_K_SORT + 1)
+            .copied()
+            .chain(sr.len()..TOP_K_SORT + 1)
+            .collect();
 
-        for &i in sr.iter().take(TOP_K_SORT + 1) {
-            new_bases.push(bases.index_axis(Axis(1), i));
-            new_quals.push(quals.index_axis(Axis(1), i));
-        }
-        for i in sr.len()..TOP_K_SORT + 1 {
-            new_bases.push(bases.index_axis(Axis(1), i));
-            new_quals.push(quals.index_axis(Axis(1), i));
-        }
+        assert_eq!(src_cols.len(), TOP_K_SORT + 1);
 
-        assert_eq!(new_bases.len(), TOP_K_SORT + 1);
-        assert_eq!(new_quals.len(), TOP_K_SORT + 1);
-
-        let new_bases = stack(Axis(1), &new_bases).unwrap();
-        let retain_idx: Vec<_> = new_bases
-            .axis_iter(Axis(0))
-            .enumerate()
-            .filter_map(|(pos, col)| {
-                let all_gap = col
+        let retain_idx: Vec<_> = (0..bases.len_of(Axis(0)))
+            .filter(|&pos| {
+                let row = bases.row(pos);
+                let all_gap = src_cols
                     .iter()
-                    .filter(|&b| *b != b'.')
-                    .all(|&b| b == b'*' || b == b'#');
-                if all_gap {
-                    None
-                } else {
-                    Some(pos)
-                }
+                    .map(|&c| row[c])
+                    .filter(|&b| b != b'.')
+                    .all(|b| b == b'*' || b == b'#');
+                !all_gap
             })
             .collect();
 
-        let new_bases = new_bases
-            .select(Axis(0), &retain_idx)
-            .as_standard_layout()
-            .to_owned();
+        let mut new_bases = Vec::with_capacity(retain_idx.len() * (TOP_K_SORT + 1));
+        let mut new_quals = Vec::with_capacity(retain_idx.len() * (TOP_K_SORT + 1));
+        for &pos in retain_idx.iter() {
+            let (brow, qrow) = (bases.row(pos), quals.row(pos));
+            for &c in src_cols.iter() {
+                new_bases.push(brow[c]);
+                new_quals.push(qrow[c]);
+            }
+        }
 
-        let new_quals = stack(Axis(1), &new_quals)
-            .unwrap()
-            .select(Axis(0), &retain_idx)
-            .as_standard_layout()
-            .to_owned();
+        let new_bases =
+            Array2::from_shape_vec((retain_idx.len(), TOP_K_SORT + 1), new_bases).unwrap();
+        let new_quals =
+            Array2::from_shape_vec((retain_idx.len(), TOP_K_SORT + 1), new_quals).unwrap();
 
         let supported = get_supported(&new_bases);
 
@@ -682,12 +696,25 @@ fn get_supported<S>(bases: &ArrayBase<S, Ix2>) -> Vec<SupportedPos>
 where
     S: Data<Elem = u8>,
 {
-    let mut counter: HashMap<u8, usize> = HashMap::default();
-    counter.insert(b'A', 0);
-    counter.insert(b'C', 0);
-    counter.insert(b'G', 0);
-    counter.insert(b'T', 0);
-    counter.insert(b'*', 0);
+    // Byte -> counter slot (A, C, G, T, *); 255 = not a counted class (panics on index, as the old map lookup did).
+    const BASE_CLASS: [u8; 128] = {
+        let mut t = [255u8; 128];
+        let mut i = 0;
+        while i < 128 {
+            t[i] = match BASE_FORWARD[i] {
+                b'A' => 0,
+                b'C' => 1,
+                b'G' => 2,
+                b'T' => 3,
+                b'*' => 4,
+                _ => 255,
+            };
+            i += 1;
+        }
+        t
+    };
+    // Packed-counter increment per class (index 255 panics, as counter[255] did).
+    const CLASS_INC: [u64; 5] = [1, 1 << 12, 1 << 24, 1 << 36, 1 << 48];
 
     let mut supporeted = Vec::new();
 
@@ -700,19 +727,27 @@ where
             ins = 0;
         }
 
-        counter.iter_mut().for_each(|(_, c)| *c = 0);
-        col.iter().for_each(|&b| {
-            if b == b'.' {
-                return;
-            }
+        let mut counter = [0usize; 5];
+        // Count in one register: class i is bits 12*i..12*i+12; chunks of <= 4095 bytes, so no carry.
+        for chunk in col.axis_chunks_iter(Axis(0), 4095) {
+            let mut packed = 0u64;
+            chunk.iter().for_each(|&b| {
+                if b == b'.' {
+                    return;
+                }
 
-            *counter.get_mut(&BASE_FORWARD[b as usize]).unwrap() += 1;
-        });
+                packed += CLASS_INC[BASE_CLASS[b as usize] as usize];
+            });
+            counter
+                .iter_mut()
+                .enumerate()
+                .for_each(|(i, c)| *c += ((packed >> (12 * i)) & 0xFFF) as usize);
+        }
 
         let thresh = (bases.len_of(Axis(1)) as f64 * 0.1) as usize;
         let n_supported = counter
             .iter()
-            .fold(0u8, |acc, (_, &c)| if c >= thresh { acc + 1 } else { acc });
+            .fold(0u8, |acc, &c| if c >= thresh { acc + 1 } else { acc });
         if n_supported >= 2 {
             supporeted.push(SupportedPos::new(tpos as u16, ins));
         }

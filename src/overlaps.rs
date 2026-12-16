@@ -1,4 +1,4 @@
-use crossbeam_channel::Sender;
+use crossbeam_channel::{unbounded, Receiver, Sender};
 use glob::glob;
 use rustc_hash::FxHashMap as HashMap;
 use rustc_hash::FxHashSet as HashSet;
@@ -9,10 +9,12 @@ use std::fmt;
 
 use std::fs::create_dir_all;
 use std::fs::File;
+use std::io;
 use std::io::prelude::*;
 use std::io::BufReader;
 use std::io::BufWriter;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::thread;
 
 use crate::aligners::{cigar_to_string, CigarOp};
 use crate::haec_io::bytes_to_u32;
@@ -114,6 +116,23 @@ impl PartialEq for Overlap {
 
 impl Eq for Overlap {}
 
+/// Index of the last `b'\t'` in `s`, testing 8 bytes at a time from the end.
+fn rfind_tab(s: &[u8]) -> Option<usize> {
+    const TABS: u64 = u64::from_ne_bytes([b'\t'; 8]);
+    const LO: u64 = u64::from_ne_bytes([0x01; 8]);
+    const HI: u64 = u64::from_ne_bytes([0x80; 8]);
+
+    let mut end = s.len();
+    while end >= 8 {
+        let x = u64::from_ne_bytes(s[end - 8..end].try_into().unwrap()) ^ TABS;
+        if (x.wrapping_sub(LO) & !x & HI) != 0 {
+            break; // s[end - 8..end] contains a tab
+        }
+        end -= 8;
+    }
+    s[..end].iter().rposition(|&c| c == b'\t')
+}
+
 pub fn parse_paf(
     mut reader: impl BufRead,
     name_to_id: &HashMap<&[u8], u32>,
@@ -124,6 +143,9 @@ pub fn parse_paf(
 
     let mut buffer = Vec::new();
     let mut processed = HashSet::default();
+    // Last query name and its lookup result (consecutive lines usually share the query).
+    let mut last_qname: Vec<u8> = Vec::new();
+    let mut last_qid = name_to_id.get(&last_qname[..]).copied();
 
     //let mut alignments = Vec::new();
     let mut tid_to_alns = HashMap::default();
@@ -134,8 +156,14 @@ pub fn parse_paf(
 
         let mut data = buffer[..len - 1].split(|&c| c == b'\t');
 
-        let qid = match name_to_id.get(data.next().unwrap()) {
-            Some(qid) => *qid,
+        let qname = data.next().unwrap();
+        if qname != &last_qname[..] {
+            last_qid = name_to_id.get(qname).copied();
+            last_qname.clear();
+            last_qname.extend_from_slice(qname);
+        }
+        let qid = match last_qid {
+            Some(qid) => qid,
             None => {
                 buffer.clear();
                 continue;
@@ -169,7 +197,10 @@ pub fn parse_paf(
         let tstart: u32 = bytes_to_u32(data.next().unwrap());
         let tend: u32 = bytes_to_u32(data.next().unwrap());
 
-        let cigar = data.last().unwrap()[5..].to_owned();
+        // Same slice as `data.last().unwrap()`: a 10th field must exist, the last field follows the last tab.
+        data.next().unwrap();
+        let line = &buffer[..len - 1];
+        let cigar = &line[rfind_tab(line).unwrap() + 1..][5..];
         //let cigar = parse_cigar(&cigar[5..]);
 
         if tid == qid {
@@ -178,14 +209,13 @@ pub fn parse_paf(
             continue;
         }
 
-        if processed.contains(&(qid, tid)) {
+        if !processed.insert((qid, tid)) {
             buffer.clear();
             continue; // We assume the first overlap between two reads is the best one
         }
-        processed.insert((qid, tid));
 
         let overlap = Overlap::new(qid, qlen, qstart, qend, strand, tid, tlen, tstart, tend);
-        let alignment = Alignment::new(overlap, cigar);
+        let alignment = Alignment::new(overlap, cigar.to_owned());
         tid_to_alns
             .entry(tid)
             .or_insert_with(|| Vec::new())
@@ -285,40 +315,145 @@ where
         })
 }
 
+pub(crate) const PREFETCH_CHUNK_SIZE: usize = 64 * 1024 * 1024;
+
+/// First batch file (glob order) decompressed by a background thread into chunks.
+pub(crate) struct PrefetchedBatch {
+    path: PathBuf,
+    chunks: Receiver<io::Result<Vec<u8>>>,
+}
+
+pub(crate) fn prefetch_first_batch<P: AsRef<Path>>(batches: P) -> Option<PrefetchedBatch> {
+    let g = batches.as_ref().join("*.oec.zst");
+    let path = glob(g.to_str().unwrap()).unwrap().next()?.unwrap();
+
+    let (sender, chunks) = unbounded();
+    let file = File::open(&path).unwrap();
+    thread::spawn(move || {
+        // Same reader as read_batches, so the decoder sees the same read sizes
+        let mut reader = BufReader::with_capacity(65_536, zstd::Decoder::new(file).unwrap());
+        let mut chunk = Vec::with_capacity(PREFETCH_CHUNK_SIZE);
+        loop {
+            let available = match reader.fill_buf() {
+                Ok(available) => available,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    if !chunk.is_empty() {
+                        let _ = sender.send(Ok(chunk));
+                    }
+                    let _ = sender.send(Err(e));
+                    return;
+                }
+            };
+            if available.is_empty() {
+                break;
+            }
+
+            let n = available.len().min(PREFETCH_CHUNK_SIZE - chunk.len());
+            chunk.extend_from_slice(&available[..n]);
+            reader.consume(n);
+
+            if chunk.len() == PREFETCH_CHUNK_SIZE {
+                if sender.send(Ok(chunk)).is_err() {
+                    return;
+                }
+                chunk = Vec::with_capacity(PREFETCH_CHUNK_SIZE);
+            }
+        }
+        if !chunk.is_empty() {
+            let _ = sender.send(Ok(chunk));
+        }
+    });
+
+    Some(PrefetchedBatch { path, chunks })
+}
+
+/// Reads the prefetched chunks in order, dropping each one once consumed.
+struct ChunkReader {
+    chunks: Receiver<io::Result<Vec<u8>>>,
+    chunk: Vec<u8>,
+    pos: usize,
+}
+
+impl Read for ChunkReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.fill_buf()?.read(buf)?;
+        self.consume(n);
+        Ok(n)
+    }
+}
+
+impl BufRead for ChunkReader {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        if self.pos == self.chunk.len() {
+            if let Ok(chunk) = self.chunks.recv() {
+                self.chunk = chunk?;
+                self.pos = 0;
+            }
+        }
+        Ok(&self.chunk[self.pos..])
+    }
+
+    fn consume(&mut self, amt: usize) {
+        self.pos += amt;
+    }
+}
+
+fn read_batch(
+    mut reader: impl BufRead,
+    name_to_id: &HashMap<&[u8], u32>,
+    core: &Option<HashSet<String>>,
+) -> HashMap<u32, Vec<Alignment>> {
+    // Read number of target reads
+    let mut buf = Vec::new();
+    let len = reader.read_until(LINE_ENDING, &mut buf).unwrap();
+    let n_targets = buf[..len - 1]
+        .iter()
+        .fold(0, |acc, &d| acc * 10 + (d - b'0') as u32);
+
+    let _tids: HashSet<_> = (0..n_targets)
+        .filter_map(|_| {
+            buf.clear();
+            let len = reader.read_until(LINE_ENDING, &mut buf).unwrap();
+
+            name_to_id.get(&buf[..len - 1]).copied()
+        })
+        .collect();
+
+    parse_paf(&mut reader, name_to_id, core, None)
+}
+
 pub(crate) fn read_batches<'a, P>(
     name_to_id: &'a HashMap<&[u8], u32>,
     core: &'a Option<HashSet<String>>,
     batches: P,
+    mut first_batch: Option<PrefetchedBatch>,
 ) -> impl Iterator<Item = HashMap<u32, Vec<Alignment>>> + 'a
 where
     P: AsRef<Path>,
     P: 'a,
 {
     let g = batches.as_ref().join("*.oec.zst");
-    glob(g.to_str().unwrap()).unwrap().map(|p| {
-        let mut reader = {
-            let file = File::open(p.unwrap()).unwrap();
-            let reader = zstd::Decoder::new(file).unwrap();
-            BufReader::with_capacity(65_536, reader)
-        };
-
-        // Read number of target reads
-        let mut buf = Vec::new();
-        let len = reader.read_until(LINE_ENDING, &mut buf).unwrap();
-        let n_targets = buf[..len - 1]
-            .iter()
-            .fold(0, |acc, &d| acc * 10 + (d - b'0') as u32);
-
-        let _tids: HashSet<_> = (0..n_targets)
-            .filter_map(|_| {
-                buf.clear();
-                let len = reader.read_until(LINE_ENDING, &mut buf).unwrap();
-
-                name_to_id.get(&buf[..len - 1]).copied()
-            })
-            .collect();
-
-        parse_paf(&mut reader, name_to_id, core, None)
+    glob(g.to_str().unwrap()).unwrap().map(move |p| {
+        let p = p.unwrap();
+        match first_batch.take().filter(|f| f.path == p) {
+            Some(prefetched) if prefetched.path == p => {
+                let reader = ChunkReader {
+                    chunks: prefetched.chunks,
+                    chunk: Vec::new(),
+                    pos: 0,
+                };
+                read_batch(reader, name_to_id, core)
+            }
+            _ => {
+                let reader = {
+                    let file = File::open(p).unwrap();
+                    let reader = zstd::Decoder::new(file).unwrap();
+                    BufReader::with_capacity(65_536, reader)
+                };
+                read_batch(reader, name_to_id, core)
+            }
+        }
     })
 }
 
@@ -328,6 +463,7 @@ pub(crate) fn alignment_reader<T: AsRef<Path>, U: AsRef<Path>>(
     core: &Option<HashSet<String>>,
     aln_mode: AlnMode<U>,
     n_threads: usize,
+    first_batch: Option<PrefetchedBatch>,
     alns_sender: Sender<(u32, Vec<Alignment>)>,
     pbar_sender: Sender<PBarNotification>,
 ) {
@@ -343,7 +479,7 @@ pub(crate) fn alignment_reader<T: AsRef<Path>, U: AsRef<Path>>(
             Box::new(batches)
         }
         AlnMode::Read(path) => {
-            let batches = read_batches(&name_to_id, &core, path);
+            let batches = read_batches(&name_to_id, &core, path, first_batch);
             Box::new(batches)
         }
         AlnMode::Write(path) => {
