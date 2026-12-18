@@ -53,6 +53,8 @@ const BASE_DECODING: [u8; 4] = [b'A', b'C', b'G', b'T'];
 
 pub struct HAECRecord {
     pub id: Vec<u8>,
+    // Only written to the corrected reads by inference
+    #[cfg_attr(not(feature = "inference"), allow(dead_code))]
     pub description: Option<Vec<u8>>,
     pub seq: HAECSeq,
     pub qual: Vec<u8>,

@@ -1,4 +1,6 @@
-use crossbeam_channel::{unbounded, Receiver, Sender};
+#[cfg(feature = "inference")]
+use crossbeam_channel::unbounded;
+use crossbeam_channel::{Receiver, Sender};
 use glob::glob;
 use rustc_hash::FxHashMap as HashMap;
 use rustc_hash::FxHashSet as HashSet;
@@ -14,6 +16,7 @@ use std::io::prelude::*;
 use std::io::BufReader;
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
+#[cfg(feature = "inference")]
 use std::thread;
 
 use crate::aligners::{cigar_to_string, CigarOp};
@@ -315,6 +318,7 @@ where
         })
 }
 
+#[cfg(feature = "inference")]
 pub(crate) const PREFETCH_CHUNK_SIZE: usize = 64 * 1024 * 1024;
 
 /// First batch file (glob order) decompressed by a background thread into chunks.
@@ -323,6 +327,7 @@ pub(crate) struct PrefetchedBatch {
     chunks: Receiver<io::Result<Vec<u8>>>,
 }
 
+#[cfg(feature = "inference")]
 pub(crate) fn prefetch_first_batch<P: AsRef<Path>>(batches: P) -> Option<PrefetchedBatch> {
     let g = batches.as_ref().join("*.oec.zst");
     let path = glob(g.to_str().unwrap()).unwrap().next()?.unwrap();

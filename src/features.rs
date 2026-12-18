@@ -1,22 +1,34 @@
-use npyz::WriterBuilder;
 use rustc_hash::FxHashMap as HashMap;
 use std::cmp::Reverse;
-use std::fs::{create_dir_all, File};
-use std::io::prelude::*;
-use std::io::{BufWriter, Result};
-use std::path::Path;
 
 use crossbeam_channel::Sender;
 
-use ndarray::{s, stack, Array, Array2, ArrayBase, ArrayViewMut1, Axis, Data, Ix2};
+use ndarray::{s, Array, Array2, ArrayBase, ArrayViewMut1, Axis, Data, Ix2};
 use ordered_float::OrderedFloat;
 
 use crate::aligners::{CigarIter, CigarOp};
 use crate::haec_io::HAECRecord;
-use crate::inference::{prepare_examples, InferenceData, WindowExample};
 use crate::overlaps::{Alignment, Strand};
-use crate::pbars::PBarNotification;
 use crate::windowing::{extract_windows, OverlapWindow};
+
+#[cfg(feature = "features")]
+use ndarray::stack;
+#[cfg(feature = "features")]
+use npyz::WriterBuilder;
+#[cfg(feature = "features")]
+use std::fs::{create_dir_all, File};
+#[cfg(feature = "features")]
+use std::io::prelude::*;
+#[cfg(feature = "features")]
+use std::io::{BufWriter, Result};
+#[cfg(feature = "features")]
+use std::path::Path;
+
+#[cfg(feature = "features")]
+use crate::pbars::PBarNotification;
+
+#[cfg(feature = "inference")]
+use crate::inference::{prepare_examples, InferenceData, WindowExample};
 
 pub(crate) const TOP_K_SORT: usize = 30;
 
@@ -756,6 +768,7 @@ where
     supporeted
 }
 
+#[cfg(feature = "features")]
 fn output_features<P: AsRef<Path>>(
     path: P,
     window_id: u16,
@@ -815,6 +828,7 @@ pub(crate) trait FeaturesOutput<'a> {
     fn emit(&mut self);
 }
 
+#[cfg(feature = "features")]
 #[derive(Clone)]
 pub(crate) struct FeatsGenOutput<'a, T>
 where
@@ -825,6 +839,7 @@ where
     pbar_sender: Sender<PBarNotification>,
 }
 
+#[cfg(feature = "features")]
 impl<T> FeatsGenOutput<'_, T>
 where
     T: AsRef<Path> + Clone,
@@ -838,6 +853,7 @@ where
     }
 }
 
+#[cfg(feature = "features")]
 impl<'a, T> FeaturesOutput<'a> for FeatsGenOutput<'a, T>
 where
     T: AsRef<Path> + Clone,
@@ -873,12 +889,14 @@ where
     }
 }
 
+#[cfg(feature = "inference")]
 pub(crate) struct InferenceOutput {
     sender: Sender<InferenceData>,
     features: Vec<WindowExample>,
     batch_size: usize,
 }
 
+#[cfg(feature = "inference")]
 impl InferenceOutput {
     pub(crate) fn new(sender: Sender<InferenceData>, batch_size: usize) -> Self {
         Self {
@@ -889,6 +907,7 @@ impl InferenceOutput {
     }
 }
 
+#[cfg(feature = "inference")]
 impl<'a> FeaturesOutput<'a> for InferenceOutput {
     fn init<'b>(&mut self, _rid: u32, _rname: &'b [u8])
     where
@@ -928,7 +947,8 @@ impl<'a> FeaturesOutput<'a> for InferenceOutput {
     }
 }
 
-#[derive(npyz::AutoSerialize, npyz::Serialize, PartialEq, Eq, Hash, Clone, Copy)]
+#[derive(PartialEq, Eq, Hash, Clone, Copy)]
+#[cfg_attr(feature = "features", derive(npyz::AutoSerialize, npyz::Serialize))]
 pub(crate) struct SupportedPos {
     pub pos: u16,
     pub ins: u8,
