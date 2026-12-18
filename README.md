@@ -10,7 +10,7 @@ HERRO (Haplotype-aware ERRor cOrrection)  is a highly accurate, haplotype-aware,
 
 ### Compile from source
 
-- [libtorch 2.4.*](https://download.pytorch.org/libtorch/cu124/libtorch-cxx11-abi-shared-with-deps-2.4.0%2Bcu124.zip)
+- [libtorch 2.4.*](https://download.pytorch.org/libtorch/cu124/libtorch-cxx11-abi-shared-with-deps-2.4.0%2Bcu124.zip) (only for the `inference` subcommand)
 - [rustup](https://rustup.rs/)
 
 
@@ -54,6 +54,19 @@ conda env create --file scripts/herro-env.yml
     RUSTFLAGS="-Ctarget-cpu=native" cargo build -q --release
     ```
     Path to the resulting binary: ```target/release/herro```
+
+    By default, only the ```inference``` subcommand is built. Subcommands are selected with Cargo features:
+
+    | Cargo features | Subcommands | Requires libtorch |
+    |---|---|---|
+    | (default) | ```inference``` | yes |
+    | ```--no-default-features --features features``` | ```features``` | no |
+    | ```--features full``` | ```inference```, ```features``` | yes |
+
+    For example, to build only the ```features``` subcommand (```LIBTORCH``` and ```LD_LIBRARY_PATH``` are not needed):
+    ```shell
+    RUSTFLAGS="-Ctarget-cpu=native" cargo build -q --release --no-default-features --features features
+    ```
 
    Building the Singularity image or compiling from source takes just a few minutes on a standard machine.
 
