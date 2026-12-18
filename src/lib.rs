@@ -1,36 +1,48 @@
-use crossbeam_channel::{bounded, unbounded, Receiver, Sender};
+#[cfg(not(any(feature = "inference", feature = "features")))]
+compile_error!("enable at least one of the `inference` or `features` Cargo features");
+
+use crossbeam_channel::{bounded, unbounded};
 use features::extract_features;
 
 use haec_io::HAECRecord;
 pub use haec_io::GzipDecoder;
 
-use pbars::{
-    get_parse_reads_spinner, set_parse_reads_spinner_finish, track_progress, PBarNotification,
-};
+use pbars::{get_parse_reads_spinner, set_parse_reads_spinner_finish, track_progress};
 
 use glob::glob;
 use rustc_hash::FxHashSet as HashSet;
 use std::fs::metadata;
-use std::io::Error;
 use std::{
-    fs::File,
-    io,
-    io::{prelude::*, BufWriter},
     path::Path,
     thread::{self},
 };
 
+use crate::overlaps::alignment_reader;
+
+#[cfg(feature = "features")]
+use crate::features::FeatsGenOutput;
+
+#[cfg(feature = "inference")]
+use crossbeam_channel::{Receiver, Sender};
+#[cfg(feature = "inference")]
+use std::{
+    fs::File,
+    io,
+    io::{prelude::*, BufWriter, Error},
+};
+
+#[cfg(feature = "inference")]
 use crate::{
-    consensus::consensus_worker,
-    features::{FeatsGenOutput, InferenceOutput},
-    inference::inference_worker,
-    overlaps::{alignment_reader, prefetch_first_batch},
+    consensus::consensus_worker, features::InferenceOutput, inference::inference_worker,
+    overlaps::prefetch_first_batch, pbars::PBarNotification,
 };
 
 mod aligners;
+#[cfg(feature = "inference")]
 mod consensus;
 mod features;
 mod haec_io;
+#[cfg(feature = "inference")]
 mod inference;
 mod mm2;
 mod overlaps;
@@ -40,6 +52,7 @@ mod windowing;
 pub(crate) const READS_BATCH_SIZE: usize = 50_000;
 pub(crate) const ALN_CHANNEL_CAPACITY: usize = 50_000;
 pub(crate) const LINE_ENDING: u8 = b'\n';
+#[cfg(feature = "inference")]
 pub(crate) const INFER_CHANNEL_CAP_FACTOR: usize = 2;
 
 pub enum AlnMode<V: AsRef<Path>> {
@@ -48,6 +61,7 @@ pub enum AlnMode<V: AsRef<Path>> {
     Write(V),
 }
 
+#[cfg(feature = "features")]
 pub fn generate_features<T, U, V>(
     reads_path: T,
     output_path: U,
@@ -113,6 +127,7 @@ pub fn generate_features<T, U, V>(
     });
 }
 
+#[cfg(feature = "inference")]
 pub fn error_correction<T, U, V>(
     reads_path: T,
     model_path: &str,
@@ -215,6 +230,7 @@ pub fn error_correction<T, U, V>(
     });
 }
 
+#[cfg(feature = "inference")]
 fn read_cluster(cluster_path: &&str) -> (Option<HashSet<String>>, Option<HashSet<String>>) {
     if !cluster_path.is_empty() {
         let file = match File::open(&cluster_path) {
@@ -275,6 +291,7 @@ fn parse_reads<P: AsRef<Path>>(
     }
 }
 
+#[cfg(feature = "inference")]
 fn correction_writer<U: AsRef<Path>>(
     reads: &[HAECRecord],
     output_path: U,
@@ -302,6 +319,7 @@ fn correction_writer<U: AsRef<Path>>(
     }
 }
 
+#[cfg(feature = "inference")]
 fn write_sequence<W: Write>(
     seq: &[u8],
     idx: Option<usize>,
@@ -327,6 +345,7 @@ fn write_sequence<W: Write>(
     Ok(())
 }
 
+#[cfg(feature = "inference")]
 fn prepare_cuda_devices(devices: &[usize]) -> Vec<usize> {
     // Try to read CUDA_VISIBLE_DEVICES
     if let Ok(cvd) = std::env::var("CUDA_VISIBLE_DEVICES") {
