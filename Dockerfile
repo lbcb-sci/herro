@@ -28,7 +28,7 @@ WORKDIR /herro
 RUN export LIBTORCH=/libtorch \
     && export LD_LIBRARY_PATH=${LIBTORCH}/lib:$LD_LIBRARY_PATH \
     && export PATH="/root/.cargo/bin:${PATH}" \
-    && RUSTFLAGS="-Ctarget-cpu=native" cargo build -q --release
+    && RUSTFLAGS="-Ctarget-cpu=native" cargo build -q --release --features full
 
 # Stage: final
 FROM nvidia/cuda:12.4.1-cudnn-runtime-ubuntu22.04 as final
